@@ -1,0 +1,250 @@
+"""
+FaceCraft - 표정 인식 기반 Minecraft 환경 제어 시스템
+Raspberry Pi 5 + OpenCV + FER + Minecraft Java RCON
+
+설치 예시:
+    pip install opencv-python fer mcrcon
+
+실행 전 환경변수 설정:
+    Linux/macOS:
+        export MC_RCON_HOST="192.168.0.100"
+        export MC_RCON_PASSWORD="your_password"
+        export MC_RCON_PORT="25575"
+
+    Windows PowerShell:
+        $env:MC_RCON_HOST="192.168.0.100"
+        $env:MC_RCON_PASSWORD="your_password"
+        $env:MC_RCON_PORT="25575"
+
+실행:
+    python facecraft.py
+
+참고:
+- Minecraft Java 서버의 server.properties에서 enable-rcon=true 설정 필요
+- RCON은 암호화되지 않으므로 신뢰할 수 있는 로컬 네트워크에서만 사용
+- FER 모델은 첫 실행 시 관련 모델 파일을 내려받을 수 있음
+"""
+
+import os
+import time
+import logging
+from typing import Optional, Tuple
+
+import cv2
+from fer import FER
+from mcrcon import MCRcon
+
+# -------------------- 사용자 설정 --------------------
+
+CAMERA_INDEX = 0
+
+# 표정이 이 시간 이상 연속으로 인식되어야 명령어 실행
+STABLE_SECONDS = 3.0
+
+# FER 인식 신뢰도 최소 기준 (0.0 ~ 1.0)
+CONFIDENCE_THRESHOLD = 0.70
+
+# 표정 분석 간격(초): 매 프레임 분석하지 않아 Raspberry Pi 부담 완화
+ANALYSIS_INTERVAL = 0.5
+
+# 같은 표정으로 명령어가 반복 실행되는 것을 방지하는 대기 시간
+COMMAND_COOLDOWN = 5.0
+
+# Minecraft RCON 접속 정보
+RCON_HOST = os.getenv("MC_RCON_HOST", "192.168.0.100")
+RCON_PASSWORD = os.getenv("MC_RCON_PASSWORD", "")
+RCON_PORT = int(os.getenv("MC_RCON_PORT", "25575"))
+
+# 표정별 Minecraft 명령어
+# RCON으로 보낼 때는 명령어 앞에 '/'를 붙이지 않습니다.
+EMOTION_COMMANDS = {
+    "happy": ("weather clear", "행복", "맑은 날씨"),
+    "sad": ("weather rain", "슬픔", "비 내리기"),
+    "angry": ("weather thunder", "분노", "천둥번개"),
+    "surprise": ("time set midnight", "놀람", "자정으로 변경"),
+}
+
+KOREAN_EMOTIONS = {
+    "happy": "행복",
+    "sad": "슬픔",
+    "angry": "분노",
+    "surprise": "놀람",
+}
+
+# -------------------- 로그 설정 --------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+
+# -------------------- Minecraft 명령어 전송 --------------------
+
+def send_minecraft_command(command: str) -> bool:
+    """RCON을 통해 Minecraft Java 서버에 명령어를 전달합니다."""
+    if not RCON_PASSWORD:
+        logging.error(
+            "RCON 비밀번호가 설정되지 않았습니다. "
+            "MC_RCON_PASSWORD 환경변수를 설정하세요."
+        )
+        return False
+
+    try:
+        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as client:
+            response = client.command(command)
+
+        logging.info("Minecraft 명령어 전송: %s", command)
+        if response:
+            logging.info("서버 응답: %s", response)
+        return True
+
+    except Exception as error:
+        logging.error("RCON 전송 실패: %s", error)
+        return False
+
+
+# -------------------- 표정 인식 및 판단 --------------------
+
+def get_emotion(detector: FER, frame) -> Tuple[Optional[str], float]:
+    """카메라 프레임에서 가장 높은 표정과 신뢰도를 반환합니다."""
+    try:
+        emotion, score = detector.top_emotion(frame)
+
+        if emotion is None or score is None:
+            return None, 0.0
+
+        if emotion not in EMOTION_COMMANDS:
+            return None, float(score)
+
+        return emotion, float(score)
+
+    except Exception as error:
+        logging.warning("표정 분석 중 오류: %s", error)
+        return None, 0.0
+
+def main():
+    if not RCON_PASSWORD:
+        logging.warning(
+            "MC_RCON_PASSWORD가 설정되지 않았습니다. "
+            "표정 인식은 가능하지만 Minecraft 명령어 전송은 실패합니다."
+        )
+
+    logging.info("FER 표정 인식 모델을 준비합니다.")
+    detector = FER(mtcnn=False)
+
+    camera = cv2.VideoCapture(CAMERA_INDEX)
+    if not camera.isOpened():
+        logging.error("카메라를 열 수 없습니다. CAMERA_INDEX를 확인하세요.")
+        return
+
+    candidate_emotion = None
+    candidate_start_time = None
+    last_triggered_emotion = None
+    last_command_time = 0.0
+    last_analysis_time = 0.0
+
+    logging.info("FaceCraft 실행 중입니다. 종료하려면 Q 키를 누르세요.")
+
+    try:
+        while True:
+            success, frame = camera.read()
+            if not success:
+                logging.warning("카메라 영상을 읽지 못했습니다.")
+                time.sleep(0.1)
+                continue
+
+            now = time.monotonic()
+
+            # 일정 간격으로만 표정을 분석
+            if now - last_analysis_time >= ANALYSIS_INTERVAL:
+                last_analysis_time = now
+                emotion, confidence = get_emotion(detector, frame)
+
+                # 신뢰도가 낮거나 지원하지 않는 표정이면 후보 초기화
+                if emotion is None or confidence < CONFIDENCE_THRESHOLD:
+                    candidate_emotion = None
+                    candidate_start_time = None
+                    last_triggered_emotion = None
+                    status_text = "표정 인식 대기 중"
+                else:
+                    # 표정이 바뀌면 유지 시간 측정을 다시 시작
+                    if emotion != candidate_emotion:
+                        candidate_emotion = emotion
+                        candidate_start_time = now
+                        last_triggered_emotion = None
+
+                    stable_time = now - candidate_start_time
+                    korean_name = KOREAN_EMOTIONS.get(emotion, emotion)
+
+                    if stable_time >= STABLE_SECONDS:
+                        cooldown_finished = (
+                            now - last_command_time >= COMMAND_COOLDOWN
+                        )
+
+                        # 같은 표정에 대해 한 번만 명령어 전송
+                        if (
+                            emotion != last_triggered_emotion
+                            and cooldown_finished
+                        ):
+                            command, _, action_name = EMOTION_COMMANDS[emotion]
+                            if send_minecraft_command(command):
+                                last_command_time = now
+                                last_triggered_emotion = emotion
+                                logging.info(
+                                    "%s 표정 확인(%.0f%%) -> %s",
+                                    korean_name,
+                                    confidence * 100,
+                                    action_name,
+                                )
+
+                    status_text = (
+                        f"{korean_name} {confidence:.0%} "
+                        f"/ 유지 {stable_time:.1f}s"
+                    )
+
+                # 화면 표시용 상태 저장
+                display_status = status_text
+
+ # 카메라 화면에 인식 상태 표시
+            if "display_status" not in locals():
+                display_status = "표정 인식 시작 중"
+
+            cv2.putText(
+                frame,
+                display_status,
+                (15, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (150, 80, 220),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                frame,
+                "FaceCraft - Press Q to quit",
+                (15, 70),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+            cv2.imshow("FaceCraft", frame)
+
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+    except KeyboardInterrupt:
+        logging.info("사용자 요청으로 프로그램을 종료합니다.")
+
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+        logging.info("FaceCraft가 종료되었습니다.")
+
+
+if __name__ == "__main__":
+    main()
